@@ -9,6 +9,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Added
 
 - `docs/DECISIONS.md`, recording five design decisions (D-001 to D-005) with their reasoning.
+- `docs/IMPLEMENTATION_PLAN.md`, with nine milestones, their tasks, dependencies, and exit checks.
 
 ### Changed
 
