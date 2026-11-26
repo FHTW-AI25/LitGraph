@@ -157,4 +157,5 @@ LitGraph uses [Semantic Versioning](https://semver.org/). The current version is
 ## Documentation
 
 - [docs/TDD.md](docs/TDD.md): the full technical design, including schemas, API contracts, queue topology, Dockerfiles, and the four-week implementation plan. It is the source of truth while the code is being written.
+- [docs/DECISIONS.md](docs/DECISIONS.md): design decisions made after the TDD was approved, with their reasoning.
 - [CLAUDE.md](CLAUDE.md): guidance for AI coding assistants working in this repository.

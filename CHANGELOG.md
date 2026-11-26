@@ -6,6 +6,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- `docs/DECISIONS.md`, recording five design decisions (D-001 to D-005) with their reasoning.
+
+### Changed
+
+- Technical design document revised to version 1.1.0:
+  - `task_category` is defined per topic instead of being a fixed enum.
+  - `litgraph-kg-mcp` writes the `:MENTIONS_ENTITY` bridge between the two graph layers.
+  - Rejecting a paper now also purges it from LightRAG, through a new `paper.purge` queue and `delete_paper_from_lightrag` tool; `papers` gains `rejected_at`.
+  - Long-running jobs get explicit delivery semantics: one-hour consumer timeout, delivery limit of 3, a claim step, and a 45-minute sprint limit.
+  - Synthesis export is a synchronous endpoint; the unused `synthesis.export` routing key is removed.
+
 ## [0.1.0] - 2026-11-26
 
 Design baseline. No implementation yet.

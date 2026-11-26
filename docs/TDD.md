@@ -3,7 +3,7 @@
 | Metadata | Value |
 | :--- | :--- |
 | **Document ID** | `TDD-LITGRAPH-001` |
-| **Version** | `1.0.1` |
+| **Version** | `1.1.0` |
 | **Status** | Approved for Implementation |
 | **Reference Architecture** | Adapted from Google ADK Technical Design Document Reference Architecture |
 | **Core Stack** | Google ADK 2.0, FastMCP, FastAPI, PostgreSQL 18 (`pgvector` + native `uuidv7()`), Neo4j 5, LightRAG, RabbitMQ, Vite + React + Tailwind CSS + shadcn/ui, OpenTelemetry + Langfuse, Docker Compose |
@@ -172,12 +172,13 @@ All three MCP servers expose **Streamable HTTP** endpoints on the internal `app_
    * `snowball_citations(doi, direction, limit)` — 1-hop references/citations traversal.
    * `download_open_pdf(doi, pdf_url)` — Enforces HTTPS academic host allowlist (`arxiv.org`, `aclanthology.org`, `openreview.net`, `semanticscholar.org`, `proceedings.mlr.press`), checks `Content-Type: application/pdf` and max size (`25 MB`), writes to the shared artifact volume (mounted read-only into `corpus-rag-mcp`).
 2. **`corpus-rag-mcp` (Port `8002` — LightRAG Integration):**
-   * `ingest_pdf_to_lightrag(topic_id, paper_id, pdf_path)` — Parses PDF via `PyMuPDF4LLM` into section-structured Markdown, extracts Abstract/Methods/Results/Limitations into cached MCP Resources, and inserts into LightRAG under the topic's workspace (§4.1).
+   * `ingest_pdf_to_lightrag(topic_id, paper_id, pdf_path)` — Parses PDF via `PyMuPDF4LLM` into section-structured Markdown, extracts Abstract/Methods/Results/Limitations into cached MCP Resources, and inserts into LightRAG under the topic's workspace (§4.1). The LightRAG document ID and source path are derived from the `papers.id` UUID, so a paper's document can later be deleted and its entities traced back to it.
    * `query_lightrag(topic_id, query, mode: Literal["local", "global", "hybrid", "mix"], top_k)` — Executes dual-level LightRAG retrieval combining Neo4j graph neighborhoods with PostgreSQL `pgvector` embeddings.
+   * `delete_paper_from_lightrag(topic_id, paper_id)` — Deletes the paper's document from LightRAG by its deterministic document ID, which also rebuilds the entities and relations it contributed to. Read-write scope; called only by the `ingest-worker` when a paper is rejected (§6.1), never exposed to an agent.
    * **MCP Resources (`use_mcp_resources=True`):** `paper://{paper_id}/abstract`, `paper://{paper_id}/methods`, `paper://{paper_id}/limitations`, `paper://{paper_id}/tables`.
 3. **`litgraph-kg-mcp` (Port `8003` — Neo4j + PostgreSQL 18):**
    * `get_corpus_blocklist(user_id, topic_id)` — Returns ingested and rejected DOIs.
-   * `upsert_paper_matrix(topic_id, row: PaperMatrixRow)` — Persists the structured taxonomy row to PostgreSQL 18, then `MERGE`s canonical `:Paper`, `:Dataset`, `:Metric`, `:Method` nodes in Neo4j. The two stores share no transaction, so the tool is idempotent and safe to retry after a partial failure.
+   * `upsert_paper_matrix(topic_id, row: PaperMatrixRow)` — Persists the structured taxonomy row to PostgreSQL 18, then `MERGE`s canonical `:Paper`, `:Dataset`, `:Metric`, `:Method` nodes in Neo4j. The two stores share no transaction, so the tool is idempotent and safe to retry after a partial failure. It rejects a `task_category` that is not in the topic's `taxonomy_schema` (§3.4), and after the `:Paper` node exists it `MERGE`s the `:MENTIONS_ENTITY` bridge edges to that paper's LightRAG entities (§4.2).
    * `upsert_paper_edge(topic_id, edge: PaperRelationEdge)` — Writes typed `:EXTENDS | :OUTPERFORMS | :CONTRADICTS | :EVALUATES_ON` relationship with `evidence_quote` and `confidence` into Neo4j.
    * `query_coverage_matrix(topic_id, row_dim, col_dim)` — Executes parameterized Cypher/SQL cross-tabulation returning populated cells and zero-count research gaps.
    * `find_contradictions(topic_id)` — Queries Neo4j for `:CONTRADICTS` subgraphs and metric discrepancies on shared `:Dataset` nodes.
@@ -188,8 +189,18 @@ All three MCP servers expose **Streamable HTTP** endpoints on the internal `app_
 
 ```python
 from enum import Enum
-from typing import List, Literal
-from pydantic import BaseModel, Field
+from typing import List, Literal, Sequence
+from pydantic import BaseModel, Field, create_model
+
+DEFAULT_TASK_CATEGORIES = (
+    "retrieval_rag",
+    "diffusion_lm",
+    "flow_matching",
+    "multi_agent",
+    "code_security",
+    "speech_audio",
+    "other",
+)
 
 
 class ModalityEnum(str, Enum):
@@ -214,15 +225,7 @@ class PaperMatrixRow(BaseModel):
     title: str = Field(min_length=5, max_length=400)
     year: int = Field(ge=1990, le=2027)
     venue: str = Field(max_length=160)
-    task_category: Literal[
-        "retrieval_rag",
-        "diffusion_lm",
-        "flow_matching",
-        "multi_agent",
-        "code_security",
-        "speech_audio",
-        "other",
-    ]
+    task_category: str = Field(max_length=64, description="One of the topic's task categories")
     modality: ModalityEnum
     architecture_family: str = Field(max_length=120)
     datasets: List[str] = Field(min_length=1, max_length=15)
@@ -237,7 +240,24 @@ class PaperRelationEdge(BaseModel):
     relation: RelationType
     evidence_quote: str = Field(min_length=20, max_length=500)
     confidence: float = Field(ge=0.0, le=1.0)
+
+
+def paper_matrix_row_for(categories: Sequence[str]) -> type[PaperMatrixRow]:
+    """Build the per-topic row model used as the extractor's output_schema."""
+    allowed = tuple(dict.fromkeys([*categories, "other"]))
+    return create_model(
+        "TopicPaperMatrixRow",
+        __base__=PaperMatrixRow,
+        task_category=(Literal[allowed], ...),
+    )
 ```
+
+`task_category` is the one per-topic field; every other field is fixed. The allowed values are stored in `research_topics.taxonomy_schema`, default to `DEFAULT_TASK_CATEGORIES` for a new topic, and always include `other`. Enforcement happens twice:
+
+* **LLM output layer:** at sprint start the worker builds the topic's model with `paper_matrix_row_for(...)` and uses it as the `paper_extractor` `output_schema`, so constrained decoding only offers that topic's values.
+* **MCP tool boundary:** the published tool schema can only declare a string, so `upsert_paper_matrix` loads the topic's list and rejects any other value at write time.
+
+A topic's list is add-only once matrix rows exist. Renaming or removing a value would require migrating stored rows and `:TaxonomyCategory` nodes, which is out of scope.
 
 ---
 
@@ -286,6 +306,7 @@ graph LR
 
 * **LightRAG (`local`, `global`, `hybrid`, `mix` modes):** Excels at open-ended conceptual discovery (for example, identifying papers that implicitly struggle with exposure bias across discrete tokens even when they use differing terminology).
 * **Canonical Taxonomy Layer:** Guarantees deterministic gap matrices, exact citation verification, and clean interactive graph exploration without noisy auto-extracted nodes overwhelming the frontend.
+* **Bridge ownership:** each server writes only the nodes it owns. The `:MENTIONS_ENTITY` edge belongs to the canonical layer and is written by `litgraph-kg-mcp` inside `upsert_paper_matrix`, because the `:Paper` node does not exist until that call and ingestion always precedes it. `litgraph-kg-mcp` finds the paper's entities through the paper UUID that ingestion records on each LightRAG document, and it reads LightRAG nodes without ever modifying them. The bridge is derived data and can be rebuilt at any time.
 
 ### 4.3 Neo4j Constraints & Indexes (Applied on Startup)
 
@@ -363,7 +384,7 @@ erDiagram
         uuid user_id FK
         varchar title
         text research_question
-        jsonb taxonomy_schema "Custom domain enums"
+        jsonb taxonomy_schema "task_category values, add-only"
         varchar neo4j_workspace UK
         timestamptz created_at
     }
@@ -402,7 +423,8 @@ erDiagram
         varchar venue
         varchar pdf_sha256
         varchar artifact_uri
-        varchar lightrag_doc_status "pending|indexed|failed"
+        varchar lightrag_doc_status "pending|indexed|failed|purged"
+        timestamptz rejected_at "Nullable"
         timestamptz created_at
     }
 
@@ -492,11 +514,12 @@ In `alembic/env.py`, configure `include_schemas=True`, `version_table_schema="li
 
 | Exchange / Queue | Type | Routing Key Pattern | Purpose |
 | :--- | :--- | :--- | :--- |
-| `litgraph.tasks` | `topic` (durable) | `sprint.start`, `paper.ingest`, `synthesis.export` | Dispatches long-running ADK sprints and manual PDF uploads to worker pools. |
+| `litgraph.tasks` | `topic` (durable) | `sprint.start`, `paper.ingest`, `paper.purge` | Dispatches long-running ADK sprints, manual PDF uploads, and LightRAG purges of rejected papers to worker pools. |
 | `q.adk.sprints` | Quorum Queue | Bound to `sprint.start` | Consumed by ADK Workers (`prefetch_count=2` to prevent memory pressure during parallel PDF extraction). |
 | `q.lightrag.ingest` | Quorum Queue | Bound to `paper.ingest` | Dedicated queue for user-uploaded PDFs parsed into LightRAG without blocking active sprints. The API writes the upload to the artifact volume; the `ingest-worker` service consumes the queue and calls `ingest_pdf_to_lightrag`. |
+| `q.lightrag.purge` | Quorum Queue | Bound to `paper.purge` | Consumed by the `ingest-worker`, which calls `delete_paper_from_lightrag` for a rejected paper and then sets `papers.lightrag_doc_status = 'purged'`. |
 | `litgraph.events` | `topic` (durable) | `sprint.{sprint_id}.*` | Real-time lifecycle events published by ADK callbacks and consumed by FastAPI WebSocket hubs. |
-| `litgraph.dlx` / `q.deadletter` | `direct` | `deadletter` | Captures poisoned jobs after 3 exponential backoff retries for inspection. |
+| `litgraph.dlx` / `q.deadletter` | `direct` | `deadletter` | Captures jobs that exceed the delivery limit of 3 (§6.3) for inspection. |
 
 ### 6.2 Message Envelope & W3C Trace Propagation
 
@@ -518,6 +541,24 @@ Every RabbitMQ message carries W3C `traceparent` headers so Langfuse merges the 
 }
 ```
 
+### 6.3 Delivery Semantics for Long-Running Jobs
+
+A sprint can run longer than RabbitMQ's default 30-minute consumer acknowledgement timeout, after which the broker closes the channel and redelivers the message. The worker queues are therefore configured so that the broker timeout never fires during normal work, and so that a redelivery is always safe:
+
+* **Queue arguments:** `q.adk.sprints`, `q.lightrag.ingest`, and `q.lightrag.purge` are declared with `x-consumer-timeout: 3600000` (1 hour), `x-delivery-limit: 3`, and `x-dead-letter-exchange: litgraph.dlx`.
+* **Acknowledge at the end:** a worker acknowledges only when the job has reached a final state, so a worker crash closes its channel and the broker redelivers the job to another worker.
+* **Wall-clock limit:** a sprint that has run for 45 minutes is cancelled by its own worker, marked `failed`, and acknowledged. Handled failures inside the workflow are treated the same way: mark `failed`, acknowledge, no automatic retry. Only the death of a worker causes a redelivery.
+* **Claim before running:** on receipt the worker claims the sprint in PostgreSQL.
+
+  ```sql
+  UPDATE litgraph.sprints
+     SET status = 'running', started_at = now()
+   WHERE id = :sprint_id AND status IN ('queued', 'running')
+  RETURNING id;
+  ```
+
+  If no row is returned the sprint is already `completed` or `failed`, and the message is acknowledged and dropped. A sprint that is still `running` when its message is redelivered was abandoned by a dead worker, so the new worker restarts it from the beginning with a fresh ADK session. This is safe because every MCP write is an idempotent upsert, at the cost of spending the sprint's tokens again.
+
 ---
 
 ## 7. API Contract Specification (FastAPI)
@@ -530,14 +571,15 @@ Every RabbitMQ message carries W3C `traceparent` headers so Langfuse merges the 
 | **Auth (Prod)** | `GET /api/v1/auth/google/login` | Redirects to Google OAuth 2.0 consent screen with PKCE challenge + signed CSRF `state`. |
 | **Auth (Prod)** | `GET /api/v1/auth/google/callback` | Exchanges authorization code, validates Google ID token via JWKS, upserts user, sets cookies. |
 | **Auth (Shared)** | `POST /api/v1/auth/refresh`, `POST /api/v1/auth/logout`, `GET /api/v1/auth/me` | Silent cookie token rotation, revocation, and current user profile. |
-| **Topics** | `GET/POST /api/v1/topics`, `PATCH /api/v1/topics/{topic_id}` | Create/manage thesis topics and custom taxonomy enums. |
+| **Topics** | `GET/POST /api/v1/topics`, `PATCH /api/v1/topics/{topic_id}` | Create/manage thesis topics and their `task_category` list (add-only once matrix rows exist, §3.4). |
 | **Sprints** | `POST /api/v1/topics/{topic_id}/sprints` | Enqueues an autonomous ADK sprint via RabbitMQ; returns `202 Accepted` + `sprint_id`. |
 | **Sprints** | `GET /api/v1/sprints/{sprint_id}` | Returns sprint metrics, Langfuse trace URL, and event log. |
 | **Papers** | `GET /api/v1/topics/{topic_id}/papers`, `POST .../papers/upload` | Paginated matrix rows (UUID v7 cursor) and manual PDF ingestion. |
-| **Papers** | `POST /api/v1/topics/{topic_id}/papers/{paper_id}/reject` | `paper_id` is the `papers.id` UUID (a DOI contains `/` and cannot be a path segment). Adds the paper's canonical ID to the persistent blocklist and removes it from the active synthesis matrix. |
+| **Papers** | `POST /api/v1/topics/{topic_id}/papers/{paper_id}/reject` | `paper_id` is the `papers.id` UUID (a DOI contains `/` and cannot be a path segment). Within the request: inserts the `rejected_papers` row, sets `papers.rejected_at`, deletes the canonical `:Paper` node with its edges (parameterized Cypher template), and removes the PDF from the artifact volume, so the matrix, heatmap, and citation check exclude the paper at once. It then publishes `paper.purge` so the paper's content is removed from LightRAG in the background; until that completes, `query_lightrag` may still return it. |
 | **Graph & Gaps** | `GET /api/v1/topics/{topic_id}/graph` | Returns combined Neo4j canonical + optional LightRAG semantic subgraph for canvas rendering. |
 | **Graph & Gaps** | `GET /api/v1/topics/{topic_id}/gaps` | Returns cross-tab coverage heatmap (method vs. dataset) and `:CONTRADICTS` clusters. |
 | **Synthesis** | `GET /api/v1/topics/{topic_id}/synthesis/latest` | Returns `related_work.tex`, `comparison_table.tex`, `references.bib`, and grounding audit JSON. |
+| **Synthesis** | `GET /api/v1/topics/{topic_id}/synthesis/latest/export` | Streams a `.zip` of `related_work.tex`, `comparison_table.tex`, and `references.bib`, built synchronously from the stored `synthesis_artifacts` row. |
 | **Realtime** | `WS /ws/sprints/{sprint_id}` | Authenticated WebSocket streaming live agent spans, newly extracted rows, and graph node deltas. |
 
 ### 7.2 Key Payload Contracts
@@ -658,7 +700,7 @@ To avoid a generic dark-neon dashboard look, LitGraph adopts a calm, high-precis
    * Split toggle to a **2D Gap Coverage Heatmap** (Architecture Family vs. Benchmark Dataset) highlighting empty zero-paper intersections as thesis gap candidates.
 4. **View 3 — Grounded LaTeX Synthesis Studio (`CodeMirror 6` + `KaTeX`):**
    * Dual-pane editor showing generated `related_work.tex` and `comparison_table.tex` alongside a formatted academic preview.
-   * Clicking any `\cite{bibtex_key}` displays the verified status badge (`100% Grounded`) and opens the supporting PDF quote. One-click copy or `.zip` export (`related_work.tex` + `tables.tex` + `references.bib`).
+   * Clicking any `\cite{bibtex_key}` displays the verified status badge (`100% Grounded`) and opens the supporting PDF quote. One-click copy or `.zip` export (`related_work.tex` + `comparison_table.tex` + `references.bib`).
 5. **View 4 — Benchmark & Ablation Telemetry Panel:**
    * Comparative charts pulling sprint records (`full_mas` vs. `single_agent` vs. `unconstrained_json` vs. `no_ltm_no_lightrag`) for token cost, latency p50/p95, schema retry rate, and citation grounding rate.
 
