@@ -150,6 +150,10 @@ The design includes an ablation harness (`eval/run_benchmarks.py`) that runs a 3
 - Bypassing paywalls or fetching PDFs from hosts outside the allowlist.
 - Replacing a collaborative LaTeX editor. LitGraph exports verified `.tex` and `.bib` files with a preview.
 
+## Versioning
+
+LitGraph uses [Semantic Versioning](https://semver.org/). The current version is in the [VERSION](VERSION) file, changes are recorded in [CHANGELOG.md](CHANGELOG.md), and the policy and release steps are in [docs/VERSIONING.md](docs/VERSIONING.md).
+
 ## Documentation
 
 - [docs/TDD.md](docs/TDD.md): the full technical design, including schemas, API contracts, queue topology, Dockerfiles, and the four-week implementation plan. It is the source of truth while the code is being written.
